@@ -21,13 +21,62 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <math.h>
 
+#define ENCODER_PPR_PHYSICAL   11    // asumsi physical PPR
+#define ENCODER_QUADRATURE     4     // STM encoder mode x4
+#define EFFECTIVE_PPR (ENCODER_PPR_PHYSICAL * ENCODER_QUADRATURE)
+
+#define SAMPLE_MS              20    // sample time in ms (50 Hz)
+#define SAMPLE_S               (SAMPLE_MS / 1000.0f)
+
+#define MAX_JOY_VALUE          100   // joystick -100..100
+
+#define DIR_FL1_PORT GPIOB
+#define DIR_FL1_PIN  GPIO_PIN_7
+#define DIR_FL2_PORT GPIOB
+#define DIR_FL2_PIN  GPIO_PIN_6
+
+#define DIR_FR1_PORT GPIOB
+#define DIR_FR1_PIN  GPIO_PIN_5
+#define DIR_FR2_PORT GPIOA
+#define DIR_FR2_PIN  GPIO_PIN_10
+
+#define DIR_RL1_PORT GPIOB
+#define DIR_RL1_PIN  GPIO_PIN_0
+#define DIR_RL2_PORT GPIOB
+#define DIR_RL2_PIN  GPIO_PIN_1
+
+#define DIR_RR1_PORT GPIOA
+#define DIR_RR1_PIN  GPIO_PIN_4
+#define DIR_RR2_PORT GPIOA
+#define DIR_RR2_PIN  GPIO_PIN_5
+
+#define DIR_STBY_PORT GPIOB
+#define DIR_STBY_PIN  GPIO_PIN_4
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef struct {
+  float Kp;
+  float Ki;
+  float Kd;
+  float integral;
+  float prev_err;
+} motor_pid_t;
 
+
+motor_pid_t pid[4];
+
+
+float pid_output[4] = {0,0,0,0};
 /* USER CODE END PTD */
+
+uint32_t pwm_arr[4] = {0,0,0,0};
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
@@ -38,6 +87,8 @@
 /* USER CODE BEGIN PM */
 
 /* USER CODE END PM */
+
+
 
 /* Private variables ---------------------------------------------------------*/
 TIM_HandleTypeDef htim1;
@@ -51,6 +102,43 @@ TIM_HandleTypeDef htim11;
 UART_HandleTypeDef huart6;
 
 /* USER CODE BEGIN PV */
+volatile int32_t enc_prev[4] = {0,0,0,0};     // last counter
+volatile int32_t enc_delta[4] = {0,0,0,0};    // delta counts per sample
+volatile float measured_rps[4] = {0,0,0,0};   // revolutions per second measured
+
+/* UART RX */
+#define RX_BUF_SIZE 64
+char rx_buf[RX_BUF_SIZE];
+volatile uint8_t rx_idx = 0;
+uint8_t rx_byte;
+
+/* joystick */
+volatile int16_t joy_LX = 0, joy_LY = 0, joy_RX = 0;
+
+/* timing */
+volatile uint32_t ms_ticks = 0;
+uint32_t last_control_ms = 0;
+
+/* Helper: read encoder counters with overflow handling */
+static int32_t read_encoder_delta(TIM_HandleTypeDef *htim, int idx)
+{
+  uint32_t cnt = __HAL_TIM_GET_COUNTER(htim);
+  int32_t cur = (int32_t)cnt;
+  int32_t prev = enc_prev[idx];
+  int32_t d = cur - prev;
+
+  /* handle 16/32-bit overflow: CubeMX set Period 65535 or 0xFFFFFFFF depending */
+  if (htim->Init.Period == 0xFFFF) {
+    if (d > 32767) d -= 65536;
+    if (d < -32768) d += 65536;
+  } else {
+    /* 32-bit */
+    if (d > 2147483647) d -= 4294967296;
+    if (d < -2147483648) d += 4294967296;
+  }
+  enc_prev[idx] = cur;
+  return d;
+}
 
 /* USER CODE END PV */
 
@@ -65,8 +153,9 @@ static void MX_TIM9_Init(void);
 static void MX_TIM10_Init(void);
 static void MX_TIM11_Init(void);
 static void MX_USART6_UART_Init(void);
-/* USER CODE BEGIN PFP */
 
+/* USER CODE BEGIN PFP */
+void parse_and_apply_uart_command(const char *s);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -112,17 +201,136 @@ int main(void)
   MX_TIM11_Init();
   MX_USART6_UART_Init();
   /* USER CODE BEGIN 2 */
+  /* --- start encoder timers --- */
+  HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL);
+  HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
+  HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
+  HAL_TIM_Encoder_Start(&htim5, TIM_CHANNEL_ALL);
+
+  /* store initial counters */
+  enc_prev[0] = (int32_t)__HAL_TIM_GET_COUNTER(&htim1);
+  enc_prev[1] = (int32_t)__HAL_TIM_GET_COUNTER(&htim2);
+  enc_prev[2] = (int32_t)__HAL_TIM_GET_COUNTER(&htim3);
+  enc_prev[3] = (int32_t)__HAL_TIM_GET_COUNTER(&htim5);
+
+  /* --- start PWM outputs --- */
+  HAL_TIM_PWM_Start(&htim11, TIM_CHANNEL_1); // FL
+  HAL_TIM_PWM_Start(&htim10, TIM_CHANNEL_1); // FR
+  HAL_TIM_PWM_Start(&htim9, TIM_CHANNEL_1);  // RL
+  HAL_TIM_PWM_Start(&htim9, TIM_CHANNEL_2);  // RR
+
+  /* read PWM ARR from timers (map to our array) */
+  pwm_arr[0] = htim11.Init.Period;
+  pwm_arr[1] = htim10.Init.Period;
+  pwm_arr[2] = htim9.Init.Period;
+  pwm_arr[3] = htim9.Init.Period;
+
+  /* Initialize PID gains (tune these on hardware) */
+  for (int i=0;i<4;i++){
+    pid[i].Kp = 0.6f;
+    pid[i].Ki = 0.2f;
+    pid[i].Kd = 0.01f;
+    pid[i].integral = 0.0f;
+    pid[i].prev_err = 0.0f;
+  }
+
+  /* Start UART receive interrupt (1 byte at a time) */
+  HAL_UART_Receive_IT(&huart6, &rx_byte, 1);
 
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+  /* USER CODE BEGIN WHILE */
   while (1)
   {
-    /* USER CODE END WHILE */
+    uint32_t now = HAL_GetTick();
+    static uint32_t last_control = 0;
 
-    /* USER CODE BEGIN 3 */
+    /* run control loop every SAMPLE_MS */
+    if ((now - last_control) >= SAMPLE_MS) {
+      last_control = now;
+
+      /* 1) baca delta encoder (tangani overflow di read_encoder_delta) */
+      enc_delta[0] = read_encoder_delta(&htim1, 0); /* FL */
+      enc_delta[1] = read_encoder_delta(&htim2, 1); /* FR */
+      enc_delta[2] = read_encoder_delta(&htim3, 2); /* RL */
+      enc_delta[3] = read_encoder_delta(&htim5, 3); /* RR */
+
+      /* 2) hitung measured RPS (revs per second) */
+      for (int i = 0; i < 4; ++i) {
+        float revs = ((float)enc_delta[i]) / (float)EFFECTIVE_PPR; /* EFFECTIVE_PPR harus terdefinisi */
+        measured_rps[i] = revs / (SAMPLE_MS / 1000.0f);
+      }
+
+      /* 3) konversi joystick -> target wheel speed (RPS)
+        asumsi: joy_* rentang -100..100; max_rps disesuaikan */
+      const float max_rpm = 620.0f; /* sesuai asumsi Anda */
+      const float max_rps = (max_rpm / 60.0f) * 0.9f;
+      float lx = (float)joy_LX / (float)MAX_JOY_VALUE;
+      float ly = (float)joy_LY / (float)MAX_JOY_VALUE;
+      float rx = (float)joy_RX / (float)MAX_JOY_VALUE;
+
+      float set_rps[4];
+      set_rps[0] = ( ly + lx + rx ) * max_rps; /* FL */
+      set_rps[1] = ( ly - lx - rx ) * max_rps; /* FR */
+      set_rps[2] = ( ly - lx + rx ) * max_rps; /* RL */
+      set_rps[3] = ( ly + lx - rx ) * max_rps; /* RR */
+
+      /* 4) PID pada domain counts-per-sample (lebih stabil) */
+      for (int i = 0; i < 4; ++i) {
+        float desired_counts = set_rps[i] * (float)EFFECTIVE_PPR * (SAMPLE_MS / 1000.0f);
+        float meas_counts = (float)enc_delta[i];
+        float err = desired_counts - meas_counts;
+
+        pid[i].integral += err * (SAMPLE_MS / 1000.0f);
+        float deriv = (err - pid[i].prev_err) / (SAMPLE_MS / 1000.0f);
+        float out = pid[i].Kp * err + pid[i].Ki * pid[i].integral + pid[i].Kd * deriv;
+        pid[i].prev_err = err;
+
+        pid_output[i] = out;
+      }
+
+      /* 5) map PID output -> DIR pin + PWM CCR (gunakan PB pins yg ada di MX_GPIO_Init) */
+      for (int i = 0; i < 4; ++i) {
+        float o = pid_output[i];
+        uint32_t arr = 1000; /* fallback */
+        switch (i) {
+          case 0: arr = htim11.Init.Period; break; /* FL -> TIM11 CH1 */
+          case 1: arr = htim10.Init.Period; break; /* FR -> TIM10 CH1 */
+          case 2: arr = htim9.Init.Period;  break; /* RL -> TIM9 CH1 */
+          case 3: arr = htim9.Init.Period;  break; /* RR -> TIM9 CH2 */
+        }
+
+        /* skala dan clamp */
+        float dutyf = fabsf(o);
+        if (dutyf > (float)arr) dutyf = (float)arr;
+        uint32_t duty = (uint32_t)dutyf;
+
+        /* set direction pins (sesuaikan polaritas jika perlu) */
+        if (i == 0) { /* FL -> PB0 */
+          HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, (o >= 0.0f) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+          __HAL_TIM_SET_COMPARE(&htim11, TIM_CHANNEL_1, duty);
+        } else if (i == 1) { /* FR -> PB1 */
+          HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, (o >= 0.0f) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+          __HAL_TIM_SET_COMPARE(&htim10, TIM_CHANNEL_1, duty);
+        } else if (i == 2) { /* RL -> PB4 */
+          HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, (o >= 0.0f) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+          __HAL_TIM_SET_COMPARE(&htim9, TIM_CHANNEL_1, duty);
+        } else { /* i==3 RR -> PB5 */
+          HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, (o >= 0.0f) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+          __HAL_TIM_SET_COMPARE(&htim9, TIM_CHANNEL_2, duty);
+        }
+      }
+
+      /* (opsional) -- di sini bisa kirim telemetry lewat UART jika perlu */
+    } /* end control step */
+
+    /* background: kecilkan beban CPU */
+    HAL_Delay(1);
   }
+  /* USER CODE END WHILE */
+
   /* USER CODE END 3 */
 }
 
